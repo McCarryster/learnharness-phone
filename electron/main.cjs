@@ -32,6 +32,7 @@ const { createSubscriptions, loadSubscriptionSDK } = require("./subscriptions.cj
 const { attachSubscriptionChild, subscriptionControl } = require("./subscription-ipc.cjs");
 const { desktopAPIHeaders } = require("./desktop-api.cjs");
 const { openWebSubscriptionBrowser } = require("./web-subscription-browser.cjs");
+const { createPhoneRemote, GATEWAY_PORT } = require("./phone-remote.cjs");
 const { randomBytes } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
@@ -154,6 +155,8 @@ let subscriptions = null;
 let subscriptionChild = null;
 // Per-launch request capability, never OAuth tokens and never renderer state.
 let desktopAPISecret = null;
+// Phone access (Android app <-> this desktop's server over Tailscale).
+let phoneRemote = null;
 let reopenWindow = null;
 const trustedAppWindows = new Set();
 
@@ -277,6 +280,7 @@ function waitUntilUp(url, tries = 150) {
 }
 
 function killServer() {
+	void phoneRemote?.stop();
 	chatgpt?.close();
 	subscriptions?.close();
 	if (!serverProcess) return;
@@ -536,7 +540,16 @@ function installUpdateNow() {
 	autoUpdater?.quitAndInstall();
 }
 
+/** Phone-enabled fork: the upstream release feed would replace this build
+ *  with one that has no phone access, so automatic updates are off. */
+const FORK_UPDATES_DISABLED = true;
+
 function setupAutoUpdater() {
+	if (FORK_UPDATES_DISABLED) {
+		log("auto-update: disabled in the phone-enabled build");
+		reportUpdateStatus("disabled");
+		return;
+	}
 	if (!app.isPackaged) {
 		log("auto-update: dev build — updater disabled");
 		reportUpdateStatus("disabled");
@@ -612,6 +625,34 @@ function applyZoom(win, factor) {
 	win.webContents.send("lh:zoom", factor);
 }
 
+/** "Phone Access…": shows the address + password the Android app needs. */
+async function showPhoneAccess() {
+	if (!phoneRemote) return;
+	for (;;) {
+		const info = await phoneRemote.info();
+		const t = info.tailscale;
+		const address = t.state === "ok" ? t.url : null;
+		const lines = [];
+		if (!info.enabled) lines.push("Phone access is OFF.");
+		else if (!info.running) lines.push(`Could not start the phone gateway (is port ${GATEWAY_PORT} in use?).`);
+		else if (t.state === "not-installed") lines.push("Tailscale was not found. Install it from tailscale.com/download on this PC and your phone, sign in to the same account, then reopen this window.");
+		else if (t.state === "logged-out") lines.push("Tailscale is installed but not connected. Open Tailscale and sign in.");
+		else if (t.state === "serve-failed") lines.push(`Tailscale could not publish the app: ${t.detail}
+In the Tailscale admin console, enable MagicDNS and HTTPS Certificates.`);
+		else lines.push(`Server address:  ${address}`);
+		if (info.enabled) lines.push(`Password:  ${info.password}`, "", "Enter both in the LearnHarness Android app. Only devices on your Tailscale network can reach this.");
+		const buttons = ["Close", ...(address ? ["Copy address"] : []), ...(info.enabled ? ["Copy password", "New password", "Turn off"] : ["Turn on"])];
+		const { response } = await dialog.showMessageBox({ type: "info", title: "Phone Access", message: "Phone Access", detail: lines.join("\n"), buttons, defaultId: 0, cancelId: 0, noLink: true });
+		const choice = buttons[response];
+		if (choice === "Copy address") require("electron").clipboard.writeText(address);
+		else if (choice === "Copy password") require("electron").clipboard.writeText(info.password);
+		else if (choice === "New password") await phoneRemote.resetPassword();
+		else if (choice === "Turn off") await phoneRemote.setEnabled(false);
+		else if (choice === "Turn on") await phoneRemote.setEnabled(true);
+		else return;
+	}
+}
+
 /** macOS needs an application menu with the Edit roles — without one,
  *  Cmd+C/V/A do nothing in the renderer. Everything else stays minimal. */
 function installMenu() {
@@ -622,6 +663,7 @@ function installMenu() {
 				{ role: "about" },
 				// Manual checks report their result in Settings → General.
 				{ label: "Check for Updates…", click: () => checkForUpdatesFromMenu() },
+				{ label: "Phone Access…", click: () => void showPhoneAccess() },
 				{ type: "separator" },
 				{ role: "hide" },
 				{ role: "hideOthers" },
@@ -722,6 +764,12 @@ async function main() {
 		await startServer(new URL(url).port);
 		await waitUntilUp(url);
 		log(`server up: ${url}`);
+		// Not awaited: Tailscale probing must never delay the window.
+		phoneRemote = createPhoneRemote({
+			configFile: path.join(app.getPath("userData"), "phone-remote.json"),
+			upstreamUrl: url, desktopSecret: desktopAPISecret, log,
+		});
+		void phoneRemote.start();
 	} else {
 		log(`dev mode: ${devUrl} — waiting for server`);
 		const { waitForDevServer } = require("./dev-server-readiness.cjs");
@@ -804,6 +852,10 @@ async function main() {
 	// The renderer's first paint can race did-finish-load — it asks for
 	// the current factor itself (mirrors "lh:zoom" pushes).
 	ipcMain.handle("lh:zoom:get", (event) => BrowserWindow.fromWebContents(event.sender)?.webContents.getZoomFactor() ?? 1);
+	ipcMain.on("lh:phone-access", (event) => {
+		if (!trustedAppWindows.has(BrowserWindow.fromWebContents(event.sender)) || !trustedSender(event, new URL(url).origin, BrowserWindow)) return;
+		void showPhoneAccess();
+	});
 	ipcMain.on("lh:expand-window", (event) => {
 		const win = BrowserWindow.fromWebContents(event.sender);
 		if (!win) return;
