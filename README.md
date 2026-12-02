@@ -64,6 +64,25 @@ All three platforms support in-app updates.
 - **External services.** Models run through your configured providers. Model requests send the context needed for the task; web research and dictation also contact external services. Local storage does not mean offline processing.
 - **Inspectable behavior.** System prompts are visible and editable. The app is open source under the AGPL-3.0 license.
 
+## Phone sync (Android) — this fork
+
+Use LearnHarness on your phone, always in sync with your PC. Your PC's desktop app serves the data; the Android app is a thin client that connects to it. Nothing is stored on the phone, and nothing is exposed to the public internet (access goes through [Tailscale](https://tailscale.com), a free private network, plus a password).
+
+**One-time setup**
+
+1. **Tailscale.** Install it on the PC and the phone and sign in to the same account on both. In the [Tailscale admin console](https://login.tailscale.com/admin/dns) → DNS, enable **MagicDNS** and **HTTPS Certificates**. (The PC's machine name is published in a public certificate log, so give it a neutral name first.)
+2. **PC.** Build and install this fork's desktop app (see below) and open it. Click **Phone** at the bottom of the sidebar (or the app menu → *Phone Access…*, press Alt on Windows). It shows the server address (`https://<pc-name>.<tailnet>.ts.net`) and a password, and can copy them or generate a new password.
+3. **Phone.** Install the APK (see below), open it, and enter the address and password once. It reconnects by itself afterwards.
+
+**Day to day:** the PC must be on with LearnHarness open, and Tailscale connected on the phone. If the phone says it can't reach the PC, open Tailscale on the phone first. Setting Tailscale's battery mode to *Unrestricted* on Android stops it from being put to sleep.
+
+**Building**
+
+- Windows installer: `npm ci && npm run plugins:setup && npm run build && node scripts/build-server.mjs && npx electron-builder --win --x64 --publish never` → `dist/LearnHarness-*-setup.exe`. Automatic updates are disabled in this fork (the upstream feed would replace it with a build that has no phone access).
+- Android APK: needs JDK 17, the Android SDK (platform 34, build-tools 34) and Gradle 8.7. From `android/`: `gradle assembleRelease` → `app/build/outputs/apk/release/app-release.apk`. It is signed with the local debug key; allow "install unknown apps" on the phone.
+
+**How it works / security:** `electron/phone-remote.cjs` runs a loopback-only gateway in the desktop app that requires the password (session cookie, brute-force throttled) and forwards to the app's private server, adding the per-launch desktop secret. `tailscale serve` publishes the gateway to your tailnet only. Never use `tailscale funnel` with this: the server holds your API keys. A phone-width layout (sidebar as a drawer) and an installable-web-app manifest are included, so a browser on the same tailnet works too.
+
 ## Development and support
 
 ```bash
